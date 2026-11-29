@@ -141,14 +141,23 @@ class JobRepository:
         rows = self.session.scalars(
             select(WorkdayScanState).where(WorkdayScanState.tenant_key == tenant_key)
         )
-        return {
-            row.search_text: {
-                "unreached_offsets": list(row.unreached_offsets or []),
+        states = {}
+        for row in rows:
+            saved = row.unreached_offsets or []
+            if isinstance(saved, dict):
+                offsets = saved.get("offsets") or []
+                end_reason = saved.get("end_reason")
+            else:
+                # Read pre-reason rows written before the JSON envelope existed.
+                offsets = saved
+                end_reason = None
+            states[row.search_text] = {
+                "unreached_offsets": list(offsets),
                 "pages_read": row.pages_read,
                 "total_pages": row.total_pages,
+                "end_reason": end_reason,
             }
-            for row in rows
-        }
+        return states
 
     def replace_workday_scan_states(self, tenant_key: str, states: dict[str, dict]) -> None:
         self.session.execute(delete(WorkdayScanState).where(
@@ -158,7 +167,10 @@ class JobRepository:
             WorkdayScanState(
                 tenant_key=tenant_key,
                 search_text=search_text,
-                unreached_offsets=list(state.get("unreached_offsets") or []),
+                unreached_offsets={
+                    "offsets": list(state.get("unreached_offsets") or []),
+                    "end_reason": state.get("end_reason"),
+                },
                 pages_read=int(state.get("pages_read") or 0),
                 total_pages=state.get("total_pages"),
                 updated_at=utc_now(),

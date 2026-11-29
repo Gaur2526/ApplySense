@@ -61,3 +61,4 @@ Do not run git commit or git push; the user commits. Before finishing, append ON
 - 2026-11-22: Walmart list scan read only 2 pages on a live run (open bug); Salesforce still 429.
 - 2026-11-22: Fix Walmart Workday list scans stopping early and report page progress. Commit message: Fix Workday pagination and report scan progress. Tests: 327 passed. Decisions needed: none.
 - 2026-11-22: Use the first Workday page total, enforce scan stop conditions, and report scan end reasons. Commit message: Use authoritative Workday totals and report scan end reasons. Tests: 334 passed. Decisions needed: none.
+- 2026-11-30: Correct skipped Workday source summaries and persist actual scan stop reasons without schema changes. Commit message: Report skipped Workday tenants and persist scan reasons. Tests: 337 passed. Decisions needed: none.

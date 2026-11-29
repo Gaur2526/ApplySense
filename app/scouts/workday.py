@@ -576,31 +576,40 @@ class WorkdayScout:
         def remember_incomplete(
             search_text: str, offsets: list[int], pages_read: int, total_pages: int | None,
             total_jobs: int | None = None, end_reason: str = "max_pages",
+            resumed_from_reason: str | None = None,
         ) -> None:
             self.incomplete_scans[search_text] = {
                 "unreached_offsets": sorted(set(offsets)),
                 "pages_read": pages_read,
                 "total_pages": total_pages,
+                "end_reason": end_reason,
             }
-            self.scan_progress[search_text] = {
+            progress = {
                 "pages_read": pages_read,
                 "total_pages": total_pages,
                 "total_jobs": total_jobs,
                 "complete": False,
                 "end_reason": end_reason,
             }
+            if resumed_from_reason is not None:
+                progress["resumed_from_reason"] = resumed_from_reason
+            self.scan_progress[search_text] = progress
 
         def record_complete(
             search_text: str, pages_read: int, total_pages: int | None,
             total_jobs: int | None, end_reason: str = "complete",
+            resumed_from_reason: str | None = None,
         ) -> None:
-            self.scan_progress[search_text] = {
+            progress = {
                 "pages_read": pages_read,
                 "total_pages": total_pages,
                 "total_jobs": total_jobs,
                 "complete": True,
                 "end_reason": end_reason,
             }
+            if resumed_from_reason is not None:
+                progress["resumed_from_reason"] = resumed_from_reason
+            self.scan_progress[search_text] = progress
 
         def page_offsets_from(start: int, total_pages: int | None) -> list[int]:
             if total_pages is None:
@@ -613,6 +622,13 @@ class WorkdayScout:
                 int(offset) for offset in prior.get("unreached_offsets", [])
                 if isinstance(offset, int) and offset >= 0
             })
+            prior_end_reason = prior.get("end_reason")
+            resumed_from_reason = (
+                str(prior_end_reason) if pending_offsets
+                else None
+            )
+            if pending_offsets and not resumed_from_reason:
+                resumed_from_reason = "unknown (legacy saved state)"
             pages_read = int(prior.get("pages_read") or 0) if pending_offsets else 0
             total_pages: int | None = prior.get("total_pages") if pending_offsets else None
             total_jobs: int | None = None
@@ -632,7 +648,8 @@ class WorkdayScout:
                     rate_limited = True
                     remaining = page_offsets_from(offset, total_pages) if total_pages else [offset, *pending_offsets]
                     remember_incomplete(
-                        search_text, remaining, pages_read, total_pages, total_jobs, "rate limited"
+                        search_text, remaining, pages_read, total_pages, total_jobs, "rate limited",
+                        resumed_from_reason,
                     )
                     break
                 budget -= 1
@@ -654,7 +671,8 @@ class WorkdayScout:
                     next_offset = offset + tenant.page_size
                     remaining = [next_offset, *pending_offsets]
                     remember_incomplete(
-                        search_text, remaining, pages_read, total_pages, total_jobs, "empty pages"
+                        search_text, remaining, pages_read, total_pages, total_jobs, "empty pages",
+                        resumed_from_reason,
                     )
                     warn_empty_pages_once()
                     stopped_current_scan = True
@@ -668,6 +686,7 @@ class WorkdayScout:
                 remember_incomplete(
                     search_text, pending_offsets, pages_read, total_pages, total_jobs,
                     "max_pages" if budget == 0 else "incomplete",
+                    resumed_from_reason,
                 )
                 if budget == 0 and total_jobs is not None:
                     truncated_total = max(truncated_total or 0, total_pages * tenant.page_size)
@@ -698,7 +717,8 @@ class WorkdayScout:
                     rate_limited = True
                     remaining = page_offsets_from(offset, total_pages) if total_pages else [offset]
                     remember_incomplete(
-                        search_text, remaining, pages_read, total_pages, total_jobs, "rate limited"
+                        search_text, remaining, pages_read, total_pages, total_jobs, "rate limited",
+                        resumed_from_reason,
                     )
                     break
                 budget -= 1
@@ -726,7 +746,8 @@ class WorkdayScout:
                     end_reason = "empty pages"
                     remaining = page_offsets_from(offset + tenant.page_size, total_pages)
                     remember_incomplete(
-                        search_text, remaining, pages_read, total_pages, total_jobs, end_reason
+                        search_text, remaining, pages_read, total_pages, total_jobs, end_reason,
+                        resumed_from_reason,
                     )
                     warn_empty_pages_once()
                     stopped_current_scan = True
@@ -743,14 +764,18 @@ class WorkdayScout:
             if stopped_current_scan:
                 continue
             if completed:
-                record_complete(search_text, pages_read, total_pages, total_jobs, end_reason)
+                record_complete(
+                    search_text, pages_read, total_pages, total_jobs, end_reason,
+                    resumed_from_reason,
+                )
             else:
                 remaining = (
                     page_offsets_from(offset, total_pages)
                     if total_pages is not None else [offset]
                 )
                 remember_incomplete(
-                    search_text, remaining, pages_read, total_pages, total_jobs, end_reason
+                    search_text, remaining, pages_read, total_pages, total_jobs, end_reason,
+                    resumed_from_reason,
                 )
                 if end_reason == "max_pages" and total_jobs is not None:
                     truncated_total = max(truncated_total or 0, total_jobs)

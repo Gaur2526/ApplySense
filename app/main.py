@@ -111,6 +111,23 @@ def _tenant_run_is_recent(last_finished: datetime | None, interval_seconds: int)
     return elapsed < interval_seconds
 
 
+def _local_eligibility_time(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    local_value = value.astimezone()
+    return f"{local_value:%H:%M} on {local_value:%Y-%m-%d} local time"
+
+
+def _first_resume_offset(scan_states: dict[str, dict]) -> int | None:
+    offsets = [
+        int(offset)
+        for state in scan_states.values()
+        for offset in state.get("unreached_offsets", [])
+        if isinstance(offset, int) and offset >= 0
+    ]
+    return min(offsets) if offsets else None
+
+
 async def _discover_workday(
     config: AppConfig,
     entries: list[CompanyEntry],
@@ -165,18 +182,25 @@ async def _discover_workday(
                             persisted_pending = repo.workday_pending_details(tenant.tenant)
                             pending = len(persisted_pending) or repo.last_tenant_pending_details("workday", tenant.tenant)
                             scan_states = repo.workday_scan_states(tenant.tenant)
+                            cooldown_summary = {
+                                "status": "skipped (cooldown)",
+                                "retry_after_seconds": remaining,
+                                "next_eligible_at": cooldown_until,
+                                "pending_details": pending,
+                                "pending_detail_titles": [
+                                    item.get("title", "Untitled") for item in persisted_pending
+                                ],
+                                "incomplete_scans": scan_states,
+                            }
+                            resume_offset = _first_resume_offset(scan_states)
+                            if resume_offset is not None:
+                                cooldown_summary["resume_offset"] = resume_offset
                             LOG.info(
                                 "Skipping Workday tenant %s during rate-limit cooldown (%d seconds remain)",
                                 tenant.tenant, int(remaining),
                             )
                             if stats is not None:
-                                stats.setdefault("sources", {})[f"workday/{tenant.tenant}"] = {
-                                    "status": "rate_limited",
-                                    "retry_after_seconds": remaining,
-                                    "pending_details": pending,
-                                    "pending_detail_titles": [item.get("title", "Untitled") for item in persisted_pending],
-                                    "incomplete_scans": scan_states,
-                                }
+                                stats.setdefault("sources", {})[f"workday/{tenant.tenant}"] = cooldown_summary
                                 stats["pending_details"] = stats.get("pending_details", 0) + pending
                             continue
                         if remaining > 0 and force:
@@ -184,19 +208,39 @@ async def _discover_workday(
                                 "--force overriding Workday rate-limit cooldown for tenant %s; further requests risk additional rate limiting",
                                 tenant.tenant,
                             )
-                    if not force and _tenant_run_is_recent(
-                        repo.last_tenant_run("workday", tenant.tenant),
-                        tenant.min_interval_seconds,
+                    last_tenant_run = repo.last_tenant_run("workday", tenant.tenant)
+                    next_tenant_run = None
+                    if last_tenant_run is not None:
+                        if last_tenant_run.tzinfo is None:
+                            last_tenant_run = last_tenant_run.replace(tzinfo=timezone.utc)
+                        next_tenant_run = last_tenant_run + timedelta(
+                            seconds=tenant.min_interval_seconds
+                        )
+                    if (
+                        not force
+                        and next_tenant_run is not None
+                        and next_tenant_run > utc_now()
                     ):
-                        LOG.info("Skipping Workday tenant %s because its minimum interval has not elapsed", tenant.tenant)
+                        scan_states = repo.workday_scan_states(tenant.tenant)
+                        LOG.info(
+                            "Skipping Workday tenant %s because its minimum interval has not elapsed",
+                            tenant.tenant,
+                        )
                         if stats is not None:
                             persisted_pending = repo.workday_pending_details(tenant.tenant)
-                            stats.setdefault("sources", {})[f"workday/{tenant.tenant}"] = {
-                                "status": "ok",
+                            minimum_interval_summary = {
+                                "status": "skipped (minimum interval)",
+                                "next_eligible_at": next_tenant_run,
                                 "pending_details": len(persisted_pending),
                                 "pending_detail_titles": [item.get("title", "Untitled") for item in persisted_pending],
-                                "incomplete_scans": repo.workday_scan_states(tenant.tenant),
+                                "incomplete_scans": scan_states,
                             }
+                            resume_offset = _first_resume_offset(scan_states)
+                            if resume_offset is not None:
+                                minimum_interval_summary["resume_offset"] = resume_offset
+                            stats.setdefault("sources", {})[
+                                f"workday/{tenant.tenant}"
+                            ] = minimum_interval_summary
                             stats["pending_details"] = stats.get("pending_details", 0) + len(persisted_pending)
                         continue
                     known_ids = repo.job_source_ids_for_source("workday")
@@ -267,12 +311,11 @@ async def _discover_workday(
                     rate_limited_until = utc_now() + timedelta(
                         seconds=config.scout.rate_limit_cooldown_seconds
                     )
-                    status = "rate_limited"
+                    status = "rate limited"
                 else:
-                    incomplete_scans = dict(getattr(scout, "incomplete_scans", {}))
-                    status = "incomplete" if incomplete_scans else "ok"
+                    status = "ok"
                 if stats is not None:
-                    stats.setdefault("sources", {})[f"workday/{tenant.tenant}"] = {
+                    source_stats = {
                         "status": status,
                         "retry_after_seconds": config.scout.rate_limit_cooldown_seconds,
                         "pending_details": pending_details,
@@ -281,6 +324,9 @@ async def _discover_workday(
                         "scan_progress": dict(getattr(scout, "scan_progress", {})),
                         "closed": getattr(scout, "closed_count", 0),
                     }
+                    if rate_limited_until is not None:
+                        source_stats["next_eligible_at"] = rate_limited_until
+                    stats.setdefault("sources", {})[f"workday/{tenant.tenant}"] = source_stats
                     stats["pending_details"] = stats.get("pending_details", 0) + pending_details
                     stats["closed"] = stats.get("closed", 0) + getattr(scout, "closed_count", 0)
 
@@ -443,7 +489,7 @@ def _log_source_summary(discovery_stats: dict) -> None:
                 **state,
                 "total_jobs": None,
                 "complete": False,
-                "end_reason": "rate limited" if status == "rate_limited" else "max_pages",
+                "end_reason": state.get("end_reason") or "unknown (legacy saved state)",
             }
             for text, state in scan_states.items()
         }
@@ -453,20 +499,23 @@ def _log_source_summary(discovery_stats: dict) -> None:
             total_jobs = state.get("total_jobs")
             pages_text = str(total_pages) if total_pages is not None else "unknown"
             jobs_text = str(total_jobs) if total_jobs is not None else "unknown"
-            reason = state.get("end_reason") or ("complete" if state.get("complete") else "max_pages")
+            reason = state.get("end_reason") or "unknown"
+            resumed_from = state.get("resumed_from_reason")
+            resumed_text = f"; resumed from {resumed_from}" if resumed_from else ""
             scan_parts.append(
                 f"pages read {int(state.get('pages_read', 0))} of {pages_text} "
-                f"(total {jobs_text}; {reason}; {search_text})"
+                f"(total {jobs_text}; {reason}{resumed_text}; {search_text})"
             )
-        if not scan_parts and source.startswith("workday/"):
-            reason = "rate limited" if status == "rate_limited" else "complete"
+        skipped = status in {"skipped (minimum interval)", "skipped (cooldown)"}
+        if not scan_parts and source.startswith("workday/") and not skipped:
+            reason = "rate limited" if status == "rate limited" else "complete"
             scan_parts.append(f"pages read 0 of unknown (total unknown; {reason})")
-        incomplete_text = status == "incomplete" or bool(scan_states) or any(
+        incomplete_text = bool(scan_states) or any(
             not item.get("complete", False) for item in progress.values()
         )
         scan_label = "incomplete scan: " if incomplete_text else ""
         scan_text = f"; {scan_label}{'; '.join(scan_parts)}" if scan_parts else ""
-        if status == "rate_limited":
+        if status == "rate limited":
             seconds = max(0.0, float(outcome.get("retry_after_seconds", 0)))
             retry_minutes = max(1, ceil(seconds / 60))
             LOG.info(
@@ -475,10 +524,31 @@ def _log_source_summary(discovery_stats: dict) -> None:
             )
         elif status == "failed":
             LOG.info("Source %s: failed; pending details=%d%s%s", source, pending, titles_text, scan_text)
-        elif status == "incomplete":
+        elif status == "incomplete scan":
             LOG.info(
                 "Source %s: incomplete scan; pending details=%d%s%s",
                 source, pending, titles_text, scan_text.replace("; incomplete scan: ", "; "),
+            )
+        elif status == "ok" and incomplete_text:
+            LOG.info(
+                "Source %s: incomplete scan; pending details=%d%s%s",
+                source, pending, titles_text, scan_text.replace("; incomplete scan: ", "; "),
+            )
+        elif skipped:
+            next_eligible = outcome.get("next_eligible_at")
+            eligible_text = (
+                _local_eligibility_time(next_eligible)
+                if isinstance(next_eligible, datetime)
+                else "unknown"
+            )
+            resume_offset = outcome.get("resume_offset")
+            resume_text = (
+                f"; will resume at offset {int(resume_offset)}"
+                if resume_offset is not None else ""
+            )
+            LOG.info(
+                "Source %s: %s; next eligible %s%s%s%s",
+                source, status, eligible_text, resume_text, titles_text, scan_text,
             )
         else:
             LOG.info("Source %s: ok; pending details=%d; closed=%d%s%s",

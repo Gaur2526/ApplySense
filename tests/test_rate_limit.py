@@ -425,8 +425,10 @@ def test_workday_rate_limit_cooldown_skips_until_force_overrides(tmp_path, monke
 
     assert run_async(scenario(False)) == []
     assert not any(host == walmart.workday.host for _method, host, _path in requests)
-    assert stats["sources"]["workday/walmart"]["status"] == "rate_limited"
+    assert stats["sources"]["workday/walmart"]["status"] == "skipped (cooldown)"
     assert stats["sources"]["workday/walmart"]["pending_details"] == 4
+    assert stats["sources"]["workday/walmart"]["next_eligible_at"] is not None
+    assert "resume_offset" not in stats["sources"]["workday/walmart"]
 
     caplog.set_level("WARNING")
     assert run_async(scenario(True)) == []
@@ -436,6 +438,87 @@ def test_workday_rate_limit_cooldown_skips_until_force_overrides(tmp_path, monke
     with make_session_factory(engine)() as session:
         last = session.scalar(select(Run).where(Run.source == "workday").order_by(Run.id.desc()))
         assert last is not None and last.rate_limited_until is None
+    engine.dispose()
+
+
+@pytest.mark.parametrize("has_saved_state", [False, True])
+def test_minimum_interval_skip_reports_next_time_and_resume_offset(
+    tmp_path, monkeypatch, caplog, has_saved_state
+):
+    registry = load_registry(ROOT / "data/company_registry.json")
+    walmart = next(item for item in verified_workday_entries(registry) if item.company_name == "Walmart")
+    database_url = f"sqlite:///{tmp_path / f'min-interval-{has_saved_state}.db'}"
+    engine = make_engine(database_url)
+    initialize_database(engine)
+    with make_session_factory(engine)() as session:
+        repo = JobRepository(session)
+        run = repo.create_run(source="workday", tenant_key="walmart")
+        repo.finish_run(run, fetched=0, filtered=0, new=0, notified=0, errors=0)
+        if has_saved_state:
+            repo.replace_workday_scan_states("walmart", {
+                "software": {
+                    "unreached_offsets": [40, 60],
+                    "pages_read": 2,
+                    "total_pages": 5,
+                    "end_reason": "rate limited",
+                }
+            })
+    engine.dispose()
+
+    class NoRequestWorkdayScout:
+        def __init__(self, **_kwargs):
+            pass
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(main, "WorkdayScout", NoRequestWorkdayScout)
+    cfg = app_config(database_url)
+    stats = {"sources": {}, "errors": 0}
+    result = run_async(main._discover_workday(
+        cfg, [walmart], stats=stats, include_rejected=False,
+        dry_run=False, force=False, run_time=utc_now(),
+    ))
+    assert result == []
+    source = stats["sources"]["workday/walmart"]
+    assert source["status"] == "skipped (minimum interval)"
+    assert source["next_eligible_at"] > utc_now()
+    if has_saved_state:
+        assert source["resume_offset"] == 40
+        assert source["incomplete_scans"]["software"]["end_reason"] == "rate limited"
+    else:
+        assert "resume_offset" not in source
+        assert source["incomplete_scans"] == {}
+
+    caplog.set_level("INFO")
+    main._log_source_summary(stats)
+    assert "skipped (minimum interval)" in caplog.text
+    assert main._local_eligibility_time(source["next_eligible_at"]) in caplog.text
+    if has_saved_state:
+        assert "will resume at offset 40" in caplog.text
+        assert "rate limited" in caplog.text
+    else:
+        assert "will resume at offset" not in caplog.text
+    engine = make_engine(database_url)
+    engine.dispose()
+
+
+def test_scan_stop_reason_persists_without_schema_change(tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'scan-reason.db'}"
+    engine = make_engine(database_url)
+    initialize_database(engine)
+    with make_session_factory(engine)() as session:
+        repo = JobRepository(session)
+        repo.replace_workday_scan_states("walmart", {
+            "software": {
+                "unreached_offsets": [60, 80],
+                "pages_read": 3,
+                "total_pages": 5,
+                "end_reason": "max_pages",
+            }
+        })
+        restored = repo.workday_scan_states("walmart")["software"]
+        assert restored["end_reason"] == "max_pages"
+        assert restored["unreached_offsets"] == [60, 80]
     engine.dispose()
 
 
@@ -555,12 +638,15 @@ def test_incomplete_scan_resumes_offsets_and_pending_details_survive_partial_sca
     ]
     assert first_stats["sources"]["workday/walmart"]["incomplete_scans"]["software engineer"] == {
         "unreached_offsets": [1, 2], "pages_read": 1, "total_pages": 3,
+        "end_reason": "rate limited",
     }
 
     engine = make_engine(database_url)
     with make_session_factory(engine)() as session:
         repo = JobRepository(session)
-        assert repo.workday_scan_states("walmart")["software engineer"]["unreached_offsets"] == [1, 2]
+        persisted_scan = repo.workday_scan_states("walmart")["software engineer"]
+        assert persisted_scan["unreached_offsets"] == [1, 2]
+        assert persisted_scan["end_reason"] == "rate limited"
         pending = repo.workday_pending_details("walmart")
         assert [item["source_id"] for item in pending] == ["walmart/R-1"]
     engine.dispose()
@@ -570,6 +656,10 @@ def test_incomplete_scan_resumes_offsets_and_pending_details_survive_partial_sca
     request_count = len(requests)
     assert run_async(discover_once(force=False, stats=cooldown_stats)) == []
     assert len(requests) == request_count
+    cooldown_source = cooldown_stats["sources"]["workday/walmart"]
+    assert cooldown_source["status"] == "skipped (cooldown)"
+    assert cooldown_source["resume_offset"] == 1
+    assert cooldown_source["next_eligible_at"] is not None
     assert cooldown_stats["sources"]["workday/walmart"]["pending_detail_titles"] == ["Software Engineer"]
     assert cooldown_stats["sources"]["workday/walmart"]["incomplete_scans"]["software engineer"]["pages_read"] == 1
 
@@ -580,6 +670,9 @@ def test_incomplete_scan_resumes_offsets_and_pending_details_survive_partial_sca
     assert second_phase_requests == [("POST", 1), ("GET", "R-1")]
     assert [job["source_id"] for job in second_jobs] == ["walmart/R-1"]
     assert second_stats["sources"]["workday/walmart"]["incomplete_scans"]["software engineer"]["unreached_offsets"] == [1, 2]
+    assert second_stats["sources"]["workday/walmart"]["scan_progress"]["software engineer"][
+        "resumed_from_reason"
+    ] == "rate limited"
     engine = make_engine(database_url)
     with make_session_factory(engine)() as session:
         assert session.scalar(select(WorkdayScanState).where(
@@ -604,10 +697,11 @@ def test_source_summary_formats_rate_limit_pending_and_failures(caplog):
     caplog.set_level("INFO")
     main._log_source_summary({"sources": {
         "workday/walmart": {
-            "status": "rate_limited", "retry_after_seconds": 7200, "pending_details": 4,
+            "status": "rate limited", "retry_after_seconds": 7200, "pending_details": 4,
             "pending_detail_titles": ["Software Engineer"],
             "incomplete_scans": {"software": {
                 "pages_read": 1, "total_pages": 3, "unreached_offsets": [20, 40],
+                "end_reason": "rate limited",
             }},
         },
         "greenhouse/MongoDB": {"status": "ok", "pending_details": 0},
@@ -627,15 +721,18 @@ def test_source_summary_shows_page_counts_for_complete_and_incomplete_workday_sc
             "status": "ok", "pending_details": 0,
             "scan_progress": {"software": {
                 "pages_read": 10, "total_pages": 10, "total_jobs": 200, "complete": True,
+                "end_reason": "complete",
             }},
         },
         "workday/salesforce": {
-            "status": "incomplete", "pending_details": 0,
+            "status": "ok", "pending_details": 0,
             "incomplete_scans": {"software": {
                 "pages_read": 2, "total_pages": 3, "unreached_offsets": [40],
+                "end_reason": "max_pages",
             }},
             "scan_progress": {"software": {
                 "pages_read": 2, "total_pages": 3, "total_jobs": 59, "complete": False,
+                "end_reason": "max_pages",
             }},
         },
     }})
