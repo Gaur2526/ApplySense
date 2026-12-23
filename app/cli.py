@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+from pathlib import Path
 
 import httpx
 
@@ -11,6 +12,7 @@ from app.database.connection import (
 )
 from app.database.repository import JobRepository
 from app.main import baseline, run
+from app.scheduled import run_scheduled
 from app.scouts.greenhouse import GreenhouseScout
 from app.scouts.workday import WorkdayScout, _list_job, normalize_workday_job
 from app.utils.logger import configure_logging
@@ -49,6 +51,9 @@ def parser() -> argparse.ArgumentParser:
     workday.add_argument("tenant_key", help="Workday tenant key or company name")
     workday.add_argument("--details", action="store_true", help="Fetch and print the first job's detail fields")
     commands.add_parser("status", help="Show the number of jobs stored in the database")
+    commands.add_parser(
+        "scheduled-run", help="Run discovery with Telegram using launchd-safe locking and logging"
+    )
     return root
 
 
@@ -124,6 +129,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "validate-config":
         print("Configuration is valid")
         return 0
+    if args.command == "scheduled-run":
+        project_root = Path(__file__).resolve().parents[1]
+        return run_scheduled(
+            config,
+            run,
+            lock_path=project_root / "data" / "scheduled-run.lock",
+            logs_dir=project_root / "logs",
+        )
     if args.command == "check-company":
         try:
             exists, jobs = asyncio.run(check_greenhouse_company(args.identifier, config))

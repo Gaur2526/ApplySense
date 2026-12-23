@@ -46,6 +46,36 @@ SQLite defaults to `./applysense.db`. Set `DATABASE_URL` to use another SQLAlche
 
 Workday uses HTTP/1.1 by default. The optional `workday.http2` setting is disabled by default; enabling it requires installing HTTPX's HTTP/2 extra with `python -m pip install 'httpx[http2]'` (which installs the `h2` dependency).
 
+## macOS scheduled runs
+
+Install the launchd job from the repository root:
+
+```sh
+bash scripts/install_launchd.sh
+```
+
+The installer creates `~/Library/LaunchAgents/com.applysense.run.plist` and schedules runs at 10:00 and 19:00 local time. The hour and minute values are at the top of the installer script. launchd runs the job after the Mac wakes if a calendar start was missed while it was asleep. It cannot run while the Mac is powered off.
+
+Check the loaded job:
+
+```sh
+launchctl print gui/$(id -u)/com.applysense.run
+```
+
+Run it once on demand:
+
+```sh
+launchctl kickstart gui/$(id -u)/com.applysense.run
+```
+
+Remove the job:
+
+```sh
+bash scripts/uninstall_launchd.sh
+```
+
+Scheduled runs call the same `run --notify` path, with a lock to prevent overlap. Logs are written to `logs/applysense-YYYY-MM-DD.log` and retained for 14 days. Walmart and Salesforce have their own minimum intervals, so extra scheduled runs are skipped safely for those tenants.
+
 ## First live run
 
 Run these commands in order from the repository root. Before the last command, edit `.env` with the Telegram credentials and set `telegram.enabled: true` in `config/config.yaml` if you want live notifications.

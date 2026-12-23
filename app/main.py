@@ -565,6 +565,7 @@ def run(
     limit: int | None = None,
     explain: bool = False,
     force: bool = False,
+    _scheduled_check_all_sources: bool = False,
 ) -> int:
     if mode not in {"discovery", "qualified"}:
         raise ValueError("mode must be discovery or qualified")
@@ -603,6 +604,13 @@ def run(
     else:
         jobs = asyncio.run(discover(config, stats=discovery_stats, run_time=run_time))
     _log_source_summary(discovery_stats)
+    source_outcomes = list(discovery_stats.get("sources", {}).values())
+    if (
+        _scheduled_check_all_sources
+        and source_outcomes
+        and all(item.get("status") == "failed" for item in source_outcomes)
+    ):
+        raise RuntimeError("all configured sources failed")
     if limit is not None:
         jobs = jobs[:limit]
     if dry_run:
