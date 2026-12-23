@@ -1,4 +1,4 @@
-# ApplySense: project state (2026-11-22)
+# ApplySense: project state (2026-12-24)
 
 Personal job-discovery assistant (Python 3.12, repo ~/Documents/ApplySense, private GitHub, .venv). It finds new jobs from company hiring systems, filters them, and alerts me on Telegram. I apply myself. It NEVER applies or messages recruiters automatically.
 
@@ -11,7 +11,7 @@ Personal job-discovery assistant (Python 3.12, repo ~/Documents/ApplySense, priv
 - Always write end-to-end tests through the real CLI (mock only HTTP): unit tests alone missed three real bugs.
 - Report: files changed, test results, limitations; wait for approval.
 
-## Built (322 tests pass)
+## Built (337 tests pass)
 - Config (config/config.yaml, .env), SQLAlchemy models and repository, schema version check.
 - Scouts: Greenhouse; generic Workday (per-tenant config, two-stage list then details, 7-day age filter at list stage, apply-by dates, rate-limit handling with Retry-After, circuit breaker, cooldown, adaptive slowdown, resumable scans, pending-details memory).
 - Filters: title-only whole-word keywords and excludes, seniority (incl. SMTS/LMTS), location (strict unknown policy, Workday assume_country from registry), experience parser (headings, alternatives, boilerplate ignored), employment type, age (max_age_days 7).
@@ -22,19 +22,19 @@ Personal job-discovery assistant (Python 3.12, repo ~/Documents/ApplySense, priv
 - Live result: real alerts received on Telegram (Walmart SE III, Salesforce MTS).
 
 ## Key settings
-max_min_years 2 (reject only if the MINIMUM required years exceeds it); max_age_days 7; employment_types [full-time]; unknown_location_policy strict; per_run_cap 20; India city list extended; Walmart pace 5s; Salesforce min interval 6h, retries 2.
+max_min_years 2 (reject only if the MINIMUM required years exceeds it); max_age_days 7; employment_types [full-time, internship, intern]; unknown_location_policy strict; per_run_cap 20; India city list extended; Walmart pace 5s; Salesforce min interval 6h, retries 2.
 
 ## Known issues
-1. Walmart list scan read only 2 pages on 2026-11-22 and reported ok (earlier ~11-15 pages). Investigate first.
+1. Fixed: Walmart pagination (reads all pages; summaries show pages read X of Y and the stop reason). Skipped tenants no longer report 'ok'.
 2. Salesforce returns 429 even on its first request; slower pacing does not help. Treat as best-effort (poll rarely; use its own alerts as a backup). Do not evade.
-3. No migrations: every schema bump forces deleting applysense.db and loses history.
+3. No migrations: every schema bump forces deleting applysense.db and loses history. Migrations are not started.
 4. Nothing is scheduled; I run `python -m app.cli run --notify` by hand.
 
 ## Roadmap, in order
-1. Fix issue 1, then add pages-read X of Y to the run summary.
-2. Versioned migrations (keep history across schema changes).
-3. Daily scheduling on my Mac (launchd or cron).
-4. Lever and Ashby scouts (public APIs; verify endpoints against docs).
+1. Daily scheduling on my Mac (launchd).
+2. Lever and Ashby scouts.
+3. Versioned migrations (required before the AI matcher adds tables).
+4. More Workday companies from the registry.
 5. Generic custom-feed adapter (config-driven JSON feeds) and a detect-ats command; Accenture (findjobs feed), then IBM.
 6. AI matcher (Claude Haiku 5.5, model id claude-haiku-5-5): structured JSON, Pydantic validation, cache by job+resume+model+prompt hash, per-run and daily call caps, untrusted job text, no tools. Needs ~$5 API credit.
 7. Resume tailoring with a deterministic grounding check (never invent skills); drafts only.
