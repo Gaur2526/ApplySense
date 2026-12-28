@@ -21,7 +21,7 @@ from app.diagnostics import format_filter_diagnostics
 from app.database.connection import initialize_database
 from app.database.models import EvaluatedJob, Run, utc_now
 from app.database.models import Job, Notification
-from app.database.repository import JobRepository
+from app.database.repository import JobRepository.  
 from app.filters.decision import FilterStatus
 from app.filters.age_filter import matches_age
 from app.filters.experience_filter import matches_experience, parse_experience_requirement
