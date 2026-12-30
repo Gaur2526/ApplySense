@@ -19,3 +19,4 @@ logs/
 *.sqlite-wal
 *.sqlite-shm
 *.sqlite-journal
+*.db.*
